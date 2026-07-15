@@ -15,6 +15,10 @@ struct ResolvedElement {
     let enabled: Bool
     let focused: Bool
     let identifier: String?
+    /// Accessibility actions supported by this element (for example AXPress).
+    /// These are preferable to coordinate clicks when available because they
+    /// keep working across window movement, display scaling, and occlusion.
+    let actions: [String]
 
     var centerX: Double { x + width / 2 }
     var centerY: Double { y + height / 2 }
@@ -37,13 +41,25 @@ final class ElementResolver {
         return result == .success
     }
 
+    private static func boolAttr(_ element: AXUIElement, _ key: String) -> Bool {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success,
+              let bool = value as? Bool else { return false }
+        return bool
+    }
+
     func focusAndReturnElement(role: String, title: String? = nil) -> ResolvedElement? {
         guard let el = resolve(byRole: role, title: title, preferFocused: true) ?? resolve(byRole: role, title: title) else {
             return nil
         }
-        AXUIElementSetAttributeValue(el.element, kAXFocusedAttribute as CFString, true as CFTypeRef)
-        usleep(100000)
-        return el
+        guard AXUIElementSetAttributeValue(el.element, kAXFocusedAttribute as CFString, true as CFTypeRef) == .success else {
+            return nil
+        }
+        for _ in 0..<5 {
+            if Self.boolAttr(el.element, kAXFocusedAttribute as String) { return el }
+            usleep(20000)
+        }
+        return nil
     }
     func resolveAll() -> [ResolvedElement] {
         var elements: [ResolvedElement] = []
@@ -116,13 +132,13 @@ final class ElementResolver {
 
         var roleVal: CFTypeRef?
         AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleVal)
-        let role = (roleVal as? String) ?? ""
+        let role = (roleVal as? String) ?? roleVal.map { String(describing: $0) } ?? ""
 
         let interactiveRoles: Set<String> = [
             "AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton",
             "AXComboBox", "AXSlider", "AXTextField", "AXTextArea",
-            "AXTextView", "AXMenuButton", "AXDisclosureTriangle",
-            "AXHandle", "AXScrollBar", "AXTabGroup",
+            "AXTextView", "AXMenuButton", "AXMenuItem", "AXMenuBarItem",
+            "AXDisclosureTriangle", "AXLink", "AXHandle", "AXScrollBar", "AXTabGroup",
         ]
 
         // Collect this element if interactive
@@ -150,10 +166,25 @@ final class ElementResolver {
             return nil
         }
 
+        guard let positionRef = posVal,
+              let sizeRef = sizeVal,
+              CFGetTypeID(positionRef) == AXValueGetTypeID(),
+              CFGetTypeID(sizeRef) == AXValueGetTypeID() else {
+            return nil
+        }
+        let positionValue = positionRef as! AXValue
+        let sizeValue = sizeRef as! AXValue
+        guard AXValueGetType(positionValue) == .cgPoint,
+              AXValueGetType(sizeValue) == .cgSize else {
+            return nil
+        }
+
         var point = CGPoint.zero
         var size = CGSize.zero
-        AXValueGetValue(posVal as! AXValue, .cgPoint, &point)
-        AXValueGetValue(sizeVal as! AXValue, .cgSize, &size)
+        guard AXValueGetValue(positionValue, .cgPoint, &point),
+              AXValueGetValue(sizeValue, .cgSize, &size) else {
+            return nil
+        }
 
         guard point.x >= 0 && point.y >= 0 && size.width > 0 && size.height > 0 else {
             return nil
@@ -183,6 +214,15 @@ final class ElementResolver {
             return nil
         }
 
+        var actionNames: CFArray?
+        let actions: [String]
+        if AXUIElementCopyActionNames(element, &actionNames) == .success,
+           let names = actionNames as? [String] {
+            actions = names
+        } else {
+            actions = []
+        }
+
         return ResolvedElement(
             ref: ref,
             element: element,
@@ -196,7 +236,8 @@ final class ElementResolver {
             height: Double(size.height),
             enabled: attrBool(kAXEnabledAttribute),
             focused: attrBool(kAXFocusedAttribute),
-            identifier: attrStr(kAXIdentifierAttribute)
+            identifier: attrStr(kAXIdentifierAttribute),
+            actions: actions
         )
     }
 }

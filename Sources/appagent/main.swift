@@ -1,12 +1,13 @@
 import AppKit
 import ArgumentParser
+import Darwin
 import Foundation
 
 struct AppAgent: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "appagent",
         abstract: "macOS Accessibility agent for AI-driven app control",
-        subcommands: [Dump.self, List.self, Act.self, Find.self, Agent.self, Wait.self]
+        subcommands: [Dump.self, Capture.self, List.self, Doctor.self, Act.self, Find.self, Agent.self, Wait.self]
     )
 }
 
@@ -41,6 +42,7 @@ struct Dump: ParsableCommand {
         }
 
         if interactive {
+            try AccessibilityTree.requireAccessibilityPermission()
             let resolver = ElementResolver(pid: resolvedPid, maxDepth: maxDepth)
             let elements = resolver.resolveAll()
             let appName = name ?? "PID \(resolvedPid)"
@@ -84,6 +86,7 @@ private func printSnapshot(appName: String, elements: [ResolvedElement]) {
 
         if el.focused { parts.append("[FOCUSED]") }
         if !el.enabled { parts.append("[DISABLED]") }
+        if !el.actions.isEmpty { parts.append("[\(el.actions.joined(separator: ","))]") }
 
         print(parts.joined(separator: " "))
     }
@@ -110,13 +113,35 @@ struct List: ParsableCommand {
     }
 }
 
+struct Doctor: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        abstract: "Report Accessibility readiness for this exact AppAgent executable"
+    )
+
+    func run() throws {
+        let executable = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
+        let parentPid = getppid()
+        let parentApp = NSRunningApplication(processIdentifier: parentPid)
+        let result: [String: Any] = [
+            "accessibilityTrusted": AXIsProcessTrusted(),
+            "screenRecordingTrusted": CGPreflightScreenCaptureAccess(),
+            "executable": executable,
+            "parentPid": parentPid,
+            "parentApplication": parentApp?.localizedName ?? "non-app process",
+            "remediation": "Grant Accessibility for AX control and Screen Recording for capture to the launching host shown here (or its terminal) in System Settings > Privacy & Security, then restart that host."
+        ]
+        let data = try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys])
+        print(String(data: data, encoding: .utf8)!)
+    }
+}
+
 struct Act: ParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "act",
         abstract: "Perform input actions on an application (virtual cursor)",
         subcommands: [
             Click.self, DoubleClick.self, RightClick.self, Hover.self,
-            TypeText.self, KeyPress.self, Scroll.self, Drag.self,
+            Press.self, SetValue.self, TypeText.self, KeyPress.self, Scroll.self, Drag.self,
         ]
     )
 }
@@ -129,6 +154,7 @@ protocol PidResolvable {
 
 extension PidResolvable {
     func resolvePid() throws -> pid_t {
+        try AccessibilityTree.requireAccessibilityPermission()
         if let name = name { return try AppAgentHelper.findPid(for: name) }
         if let pid = pid { return pid }
         throw ValidationError("Specify either --pid or --name")
@@ -251,6 +277,76 @@ struct Hover: ParsableCommand, PidResolvable {
     }
 }
 
+struct Press: ParsableCommand, PidResolvable {
+    static let configuration = CommandConfiguration(
+        abstract: "Invoke an element's semantic accessibility action (AXPress by default)"
+    )
+    @Option(name: .long) var pid: pid_t?
+    @Option(name: .long) var name: String?
+    @Flag(name: .long) var visual = false
+    @Option(name: .long, help: "Element ref from `dump --interactive` (e.g. @e3)") var ref: String?
+    @Option(name: .long, help: "Accessibility role to resolve") var role: String?
+    @Option(name: .long, help: "Title/label filter when using --role") var title: String?
+    @Option(name: .long, help: "Accessibility action name (default: AXPress)") var action: String = "AXPress"
+
+    func run() throws {
+        let pid = try resolvePid()
+        let element: ResolvedElement
+        if let ref {
+            element = try resolveElementRef(ref)
+        } else if let role {
+            guard let resolved = ElementResolver(pid: pid).resolve(byRole: role, title: title, preferFocused: true) else {
+                throw ValidationError("No element found: role=\(role) title=\(title ?? "any")")
+            }
+            element = resolved
+        } else {
+            throw ValidationError("Specify --ref @eN or --role/--title")
+        }
+        guard element.actions.contains(action) else {
+            throw ValidationError("Element @e\(element.ref) (\(element.role) \(element.title ?? "")) does not advertise \(action); supported actions: \(element.actions.joined(separator: ", "))")
+        }
+        try ActionExecutor(pid: pid, showCursor: visual).performAccessibilityAction(
+            on: element.element,
+            action: action,
+            at: CGPoint(x: element.centerX, y: element.centerY)
+        )
+    }
+}
+
+struct SetValue: ParsableCommand, PidResolvable {
+    static let configuration = CommandConfiguration(
+        commandName: "set-value",
+        abstract: "Set an editable element's AXValue directly (focus-independent)"
+    )
+    @Option(name: .long) var pid: pid_t?
+    @Option(name: .long) var name: String?
+    @Flag(name: .long) var visual = false
+    @Option(name: .long, help: "Element ref from `dump --interactive` (e.g. @e3)") var ref: String?
+    @Option(name: .long, help: "Editable accessibility role to resolve") var role: String?
+    @Option(name: .long, help: "Title/label filter when using --role") var title: String?
+    @Option(name: .long, help: "Text to assign") var value: String
+
+    func run() throws {
+        let pid = try resolvePid()
+        let element: ResolvedElement
+        if let ref {
+            element = try resolveElementRef(ref)
+        } else if let role {
+            guard let resolved = ElementResolver(pid: pid).resolve(byRole: role, title: title, preferFocused: true) else {
+                throw ValidationError("No element found: role=\(role) title=\(title ?? "any")")
+            }
+            element = resolved
+        } else {
+            throw ValidationError("Specify --ref @eN or --role/--title")
+        }
+        try ActionExecutor(pid: pid, showCursor: visual).setAccessibilityValue(
+            on: element.element,
+            value: value,
+            at: CGPoint(x: element.centerX, y: element.centerY)
+        )
+    }
+}
+
 struct TypeText: ParsableCommand, PidResolvable {
     static let configuration = CommandConfiguration(abstract: "Type text into the target application")
     @Option(name: .long) var pid: pid_t?
@@ -266,9 +362,8 @@ struct TypeText: ParsableCommand, PidResolvable {
         if focusFirst || focusRole != nil {
             let resolver = ElementResolver(pid: pid)
             let role = focusRole ?? "AXTextArea"
-            if let el = resolver.focusAndReturnElement(role: role) {
-                try ActionExecutor(pid: pid, showCursor: visual).click(x: el.centerX, y: el.centerY)
-                usleep(300000)
+            guard resolver.focusAndReturnElement(role: role) != nil else {
+                throw ValidationError("No focusable element found for role \(role); refusing to type into an unknown target")
             }
         }
         try ActionExecutor(pid: pid, showCursor: visual).type(text: text)
@@ -371,6 +466,7 @@ struct Find: ParsableCommand {
             if let enabled = match.enabled { entry["enabled"] = enabled }
             if let focused = match.focused { entry["focused"] = focused }
             if let id = match.identifier { entry["identifier"] = id }
+            if let actions = match.actions { entry["actions"] = actions }
             if center, let cp = match.centerPoint {
                 entry["center"] = ["x": cp.x, "y": cp.y]
             }
@@ -402,6 +498,7 @@ struct Agent: ParsableCommand {
     var visual = false
 
     func run() throws {
+        try AccessibilityTree.requireAccessibilityPermission()
         let resolvedPid: pid_t
         if let pid = pid {
             resolvedPid = pid
@@ -487,6 +584,39 @@ struct Agent: ParsableCommand {
                         sendError("hover requires x and y"); continue
                     }
                     try executor.hover(x: x, y: y)
+
+                case "press":
+                    guard let role = json["role"] as? String else {
+                        sendError("press requires role and optional title/action"); continue
+                    }
+                    let title = json["title"] as? String
+                    let actionName = json["accessibilityAction"] as? String ?? "AXPress"
+                    guard let element = ElementResolver(pid: resolvedPid).resolve(byRole: role, title: title, preferFocused: true) else {
+                        sendError("No element found: role=\(role) title=\(title ?? "any")"); continue
+                    }
+                    guard element.actions.contains(actionName) else {
+                        sendError("Element @e\(element.ref) does not advertise \(actionName); supported actions: \(element.actions.joined(separator: ", "))"); continue
+                    }
+                    try executor.performAccessibilityAction(
+                        on: element.element,
+                        action: actionName,
+                        at: CGPoint(x: element.centerX, y: element.centerY)
+                    )
+
+                case "setValue":
+                    guard let role = json["role"] as? String,
+                          let value = json["value"] as? String else {
+                        sendError("setValue requires role, value, and optional title"); continue
+                    }
+                    let title = json["title"] as? String
+                    guard let element = ElementResolver(pid: resolvedPid).resolve(byRole: role, title: title, preferFocused: true) else {
+                        sendError("No element found: role=\(role) title=\(title ?? "any")"); continue
+                    }
+                    try executor.setAccessibilityValue(
+                        on: element.element,
+                        value: value,
+                        at: CGPoint(x: element.centerX, y: element.centerY)
+                    )
 
                 case "type":
                     guard let text = json["text"] as? String else {

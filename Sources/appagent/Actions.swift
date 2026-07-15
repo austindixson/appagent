@@ -26,10 +26,13 @@ final class ActionExecutor {
     func doubleClick(x: Double, y: Double) throws {
         let point = CGPoint(x: x, y: y)
         visual(at: point)
-        let clickCount = 2
-        postMouseEvent(type: .leftMouseDown, point: point, clickCount: clickCount)
+        postMouseEvent(type: .leftMouseDown, point: point, clickCount: 1)
         usleep(50000)
-        postMouseEvent(type: .leftMouseUp, point: point, clickCount: clickCount)
+        postMouseEvent(type: .leftMouseUp, point: point, clickCount: 1)
+        usleep(50000)
+        postMouseEvent(type: .leftMouseDown, point: point, clickCount: 2)
+        usleep(50000)
+        postMouseEvent(type: .leftMouseUp, point: point, clickCount: 2)
     }
 
     func rightClick(x: Double, y: Double) throws {
@@ -84,12 +87,14 @@ final class ActionExecutor {
 
     func scroll(x: Double, y: Double, deltaX: Double, deltaY: Double) throws {
         let point = CGPoint(x: x, y: y)
+        visual(at: point)
         postScrollEvent(point: point, deltaX: Int32(deltaX), deltaY: Int32(deltaY))
     }
 
     func drag(fromX: Double, fromY: Double, toX: Double, toY: Double, steps: Int = 20) throws {
         let start = CGPoint(x: fromX, y: fromY)
         let end = CGPoint(x: toX, y: toY)
+        visual(at: start)
 
         postMouseEvent(type: .leftMouseDown, point: start)
         usleep(100000)
@@ -106,6 +111,34 @@ final class ActionExecutor {
 
         usleep(100000)
         postMouseEvent(type: .leftMouseUp, point: end)
+    }
+
+    /// Invoke a semantic Accessibility action directly. This avoids depending
+    /// on a visible pixel and is the preferred activation path for controls
+    /// that advertise AXPress (buttons, menu items, checkboxes, tabs, etc.).
+    /// A supplied point renders the opt-in virtual cursor without activating
+    /// the target application or moving the user's hardware cursor.
+    func performAccessibilityAction(
+        on element: AXUIElement,
+        action: String = kAXPressAction as String,
+        at point: CGPoint? = nil
+    ) throws {
+        if let point { visual(at: point) }
+        let result = AXUIElementPerformAction(element, action as CFString)
+        guard result == .success else {
+            throw ActionError.actionFailed("\(action) returned \(result.rawValue)")
+        }
+    }
+
+    /// Set an editable accessibility value without synthesizing key events.
+    /// Returns a clear failure for read-only controls instead of silently typing
+    /// into whichever application happens to own keyboard focus.
+    func setAccessibilityValue(on element: AXUIElement, value: String, at point: CGPoint? = nil) throws {
+        if let point { visual(at: point) }
+        let result = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFTypeRef)
+        guard result == .success else {
+            throw ActionError.actionFailed("AXValue set returned \(result.rawValue)")
+        }
     }
 
     private func postMouseEvent(type: CGEventType, point: CGPoint, clickCount: Int = 1) {

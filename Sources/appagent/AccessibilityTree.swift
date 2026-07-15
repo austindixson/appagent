@@ -11,12 +11,13 @@ struct ElementNode: Codable {
     let enabled: Bool?
     let focused: Bool?
     let identifier: String?
+    let actions: [String]?
     let children: [ElementNode]?
     let childCount: Int?
 
     enum CodingKeys: String, CodingKey {
         case role, title, description, value, position, size
-        case enabled, focused, identifier, children, childCount
+        case enabled, focused, identifier, actions, children, childCount
     }
 
     func search(role: String? = nil, title: String? = nil, substring: Bool = true) -> [ElementNode] {
@@ -64,11 +65,18 @@ struct ElementNode: Codable {
 final class AccessibilityTree {
     private let maxDepth: Int
 
+    static func requireAccessibilityPermission() throws {
+        guard AXIsProcessTrusted() else {
+            throw AgentError.accessibilityDenied
+        }
+    }
+
     init(maxDepth: Int = 32) {
         self.maxDepth = maxDepth
     }
 
     func dump(pid: pid_t) throws -> ElementNode {
+        try Self.requireAccessibilityPermission()
         let app = AXUIElementCreateApplication(pid)
         var role: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(app, kAXRoleAttribute as CFString, &role)
@@ -84,7 +92,7 @@ final class AccessibilityTree {
                 role: "...",
                 title: nil, description: nil, value: nil,
                 position: nil, size: nil,
-                enabled: nil, focused: nil, identifier: nil,
+                enabled: nil, focused: nil, identifier: nil, actions: nil,
                 children: nil, childCount: nil
             )
         }
@@ -94,6 +102,7 @@ final class AccessibilityTree {
         let desc = attrString(element, key: kAXDescriptionAttribute)
         let value = attrValue(element, key: kAXValueAttribute)
         let identifier = attrString(element, key: kAXIdentifierAttribute)
+        let actions = actionNames(element)
 
         let position = attrPoint(element, key: kAXPositionAttribute)
         let size = attrSize(element, key: kAXSizeAttribute)
@@ -142,9 +151,17 @@ final class AccessibilityTree {
             enabled: enabled,
             focused: focused,
             identifier: identifier,
+            actions: actions,
             children: childNodes,
             childCount: childCount
         )
+    }
+
+    private func actionNames(_ element: AXUIElement) -> [String]? {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(element, &names) == .success,
+              let values = names as? [String], !values.isEmpty else { return nil }
+        return values
     }
 
     private func attrString(_ element: AXUIElement, key: String) -> String? {
@@ -177,8 +194,12 @@ final class AccessibilityTree {
         guard AXUIElementCopyAttributeValue(element, key as CFString, &cfValue) == .success else {
             return nil
         }
+        guard let rawValue = cfValue,
+              CFGetTypeID(rawValue) == AXValueGetTypeID() else { return nil }
+        let value = rawValue as! AXValue
+        guard AXValueGetType(value) == .cgPoint else { return nil }
         var point = CGPoint.zero
-        if AXValueGetValue(cfValue as! AXValue, .cgPoint, &point) {
+        if AXValueGetValue(value, .cgPoint, &point) {
             return ["x": Double(point.x), "y": Double(point.y)]
         }
         return nil
@@ -189,8 +210,12 @@ final class AccessibilityTree {
         guard AXUIElementCopyAttributeValue(element, key as CFString, &cfValue) == .success else {
             return nil
         }
+        guard let rawValue = cfValue,
+              CFGetTypeID(rawValue) == AXValueGetTypeID() else { return nil }
+        let value = rawValue as! AXValue
+        guard AXValueGetType(value) == .cgSize else { return nil }
         var size = CGSize.zero
-        if AXValueGetValue(cfValue as! AXValue, .cgSize, &size) {
+        if AXValueGetValue(value, .cgSize, &size) {
             return ["width": Double(size.width), "height": Double(size.height)]
         }
         return nil
@@ -205,7 +230,7 @@ enum AgentError: Error, CustomStringConvertible {
     var description: String {
         switch self {
         case .accessibilityDenied:
-            return "Accessibility permission denied. Grant permission in System Preferences > Privacy & Security > Accessibility."
+            return "Accessibility permission denied for this AppAgent executable. Run `appagent doctor`, then grant the launching app or terminal in System Settings > Privacy & Security > Accessibility."
         case .appNotFound(let name):
             return "Application not found: \(name)"
         case .noPidFound(let name):

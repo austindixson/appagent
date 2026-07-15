@@ -8,7 +8,9 @@ enum CursorOverlay {
         return true
     }()
 
-    static func show(at point: CGPoint, duration: TimeInterval = 0.75) {
+    /// A short, click-through indicator. CLI actions must keep their process
+    /// alive long enough to render it, so this default is deliberately bounded.
+    static func show(at point: CGPoint, duration: TimeInterval = 0.20) {
         DispatchQueue.main.async {
             if window == nil {
                 window = makeWindow()
@@ -23,13 +25,13 @@ enum CursorOverlay {
             w.orderFront(nil)
 
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.1
+                ctx.duration = 0.04
                 w.animator().alphaValue = 1.0
             }
 
             DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
                 NSAnimationContext.runAnimationGroup({ ctx in
-                    ctx.duration = 0.2
+                    ctx.duration = 0.08
                     w.animator().alphaValue = 0
                 }, completionHandler: {
                     w.orderOut(nil)
@@ -37,8 +39,9 @@ enum CursorOverlay {
             }
         }
 
-        // Pump the run loop so animations fire
-        let deadline = Date(timeIntervalSinceNow: duration + 0.5)
+        // Keep a short-lived CLI process alive through the visible flash and
+        // fade-out, without paying the old 1.25s latency on every action.
+        let deadline = Date(timeIntervalSinceNow: duration + 0.12)
         while Date() < deadline {
             RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
         }
